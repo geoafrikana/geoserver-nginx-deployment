@@ -1,0 +1,3 @@
+# Scripts and configs are executed or mounted inside Linux containers;
+# keep LF line endings regardless of the client platform.
+* text=auto eol=lf
