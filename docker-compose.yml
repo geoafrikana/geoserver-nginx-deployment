@@ -24,20 +24,46 @@ services:
 
   nginx:
     image: nginx:latest
-    container_name: nginx_container
     ports:
       - "443:443"
       - "80:80"
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN must be set in .env}
+    # Start NGINX through the image entrypoint (which renders the templates)
+    # and reload it every 6 hours so renewed certificates are picked up.
+    # Reloads are graceful: open connections are not dropped.
+    command:
+      - /bin/sh
+      - -c
+      - while :; do sleep 21600; nginx -s reload; done & exec /docker-entrypoint.sh nginx -g 'daemon off;'
     volumes:
       - ./nginx/templates:/etc/nginx/templates:ro
-      - /etc/letsencrypt:/etc/letsencrypt:ro
+      - certbot_certs:/etc/letsencrypt:ro
+      - certbot_www:/var/www/certbot:ro
     depends_on:
       - geoserver
     networks:
       - geoserver_network
 
+  certbot:
+    image: certbot/certbot:v5.11.0
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN must be set in .env}
+    # Attempt renewal twice a day. certbot only renews certificates close to
+    # expiry, using the webroot settings stored at issuance
+    # (scripts/init-cert.sh). NGINX loads renewed files on its next reload.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - trap exit TERM; while :; do certbot renew --webroot --webroot-path /var/www/certbot --quiet; sleep 43200 & wait $${!}; done
+    volumes:
+      - certbot_certs:/etc/letsencrypt
+      - certbot_www:/var/www/certbot
+
 networks:
   geoserver_network:
     driver: bridge
+
+volumes:
+  certbot_certs:
+  certbot_www:
