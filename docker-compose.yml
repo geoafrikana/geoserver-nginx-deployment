@@ -12,10 +12,11 @@ services:
     ports:
       - "443:443"
       - "80:80"
+    environment:
+      DOMAIN: ${DOMAIN:?DOMAIN must be set in .env}
     volumes:
-      - ./nginx.conf:/etc/nginx/nginx.conf
-      - /etc/letsencrypt/live/geoafrikana.name.ng/fullchain.pem:/etc/nginx/fullchain.pem
-      - /etc/letsencrypt/live/geoafrikana.name.ng/privkey.pem:/etc/nginx/privkey.pem
+      - ./nginx/templates:/etc/nginx/templates:ro
+      - /etc/letsencrypt:/etc/letsencrypt:ro
     depends_on:
       - geoserver
     networks:
