@@ -1,7 +1,18 @@
+# GeoServer behind NGINX with Let's Encrypt certificates.
+# All settings come from .env (see .env.example).
+name: geoserver-nginx
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
 services:
   geoserver:
     # 2.26.x is end of life; 2.28.x is the maintained 2.x release line.
     image: docker.osgeo.org/geoserver:2.28.6.1
+    restart: unless-stopped
     # No published ports: GeoServer is reachable only through NGINX on the
     # internal Docker network.
     entrypoint: ["/bin/sh", "/opt/deploy/entrypoint.sh"]
@@ -17,16 +28,30 @@ services:
       SKIP_DEMO_DATA: "true"
       # Run Tomcat as an unprivileged user instead of root.
       RUN_UNPRIVILEGED: "true"
+      EXTRA_JAVA_OPTS: ${GEOSERVER_JAVA_OPTS:--Xms256m -Xmx1g}
     volumes:
+      - geoserver_data:/opt/geoserver_data
       - ./geoserver/entrypoint.sh:/opt/deploy/entrypoint.sh:ro
     networks:
-      - geoserver_network
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null 'http://localhost:8080/geoserver/ows?service=WMS&version=1.3.0&request=GetCapabilities' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 180s
+      start_interval: 5s
+    logging: *default-logging
 
   nginx:
-    image: nginx:latest
+    image: nginx:1.30.9-alpine
+    restart: unless-stopped
+    depends_on:
+      geoserver:
+        condition: service_healthy
     ports:
-      - "443:443"
       - "80:80"
+      - "443:443"
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN must be set in .env}
     # Start NGINX through the image entrypoint (which renders the templates)
@@ -40,13 +65,21 @@ services:
       - ./nginx/templates:/etc/nginx/templates:ro
       - certbot_certs:/etc/letsencrypt:ro
       - certbot_www:/var/www/certbot:ro
-    depends_on:
-      - geoserver
     networks:
-      - geoserver_network
+      - backend
+    healthcheck:
+      # Exercises the TLS listener; -k because the name is 127.0.0.1.
+      test: ["CMD", "curl", "-fsSk", "-o", "/dev/null", "https://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+      start_interval: 2s
+    logging: *default-logging
 
   certbot:
     image: certbot/certbot:v5.11.0
+    restart: unless-stopped
     environment:
       DOMAIN: ${DOMAIN:?DOMAIN must be set in .env}
     # Attempt renewal twice a day. certbot only renews certificates close to
@@ -59,11 +92,23 @@ services:
     volumes:
       - certbot_certs:/etc/letsencrypt
       - certbot_www:/var/www/certbot
+    healthcheck:
+      # Unhealthy when the certificate expires within 7 days, i.e. renewal
+      # has been failing for weeks.
+      test: ["CMD-SHELL", "openssl x509 -checkend 604800 -noout -in \"/etc/letsencrypt/live/$$DOMAIN/fullchain.pem\""]
+      interval: 1h
+      timeout: 10s
+      retries: 1
+      start_period: 30s
+      start_interval: 5s
+    logging: *default-logging
 
 networks:
-  geoserver_network:
-    driver: bridge
+  # Shared by NGINX and GeoServer only. Not marked internal so GeoServer can
+  # still reach remote WMS/WFS services and databases.
+  backend:
 
 volumes:
+  geoserver_data:
   certbot_certs:
   certbot_www:

@@ -70,6 +70,15 @@ server {
         return 302 /geoserver/web/;
     }
 
+    # Container healthcheck; only answered for requests from inside the container.
+    location = /healthz {
+        access_log off;
+        allow 127.0.0.1;
+        deny all;
+        default_type text/plain;
+        return 200 "ok\n";
+    }
+
     location /geoserver/ {
         # With a variable and no URI part, the request URI is passed unchanged.
         set $geoserver_upstream http://geoserver:8080;
