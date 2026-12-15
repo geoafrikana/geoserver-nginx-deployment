@@ -3,6 +3,9 @@
 
 # Run everything from the repository root so docker compose finds
 # docker-compose.yml and .env regardless of the caller's working directory.
+# CALLER_PWD keeps the original directory for resolving user-supplied paths.
+# shellcheck disable=SC2034  # used by the scripts that source this file
+CALLER_PWD="$PWD"
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT" || exit 1
 
