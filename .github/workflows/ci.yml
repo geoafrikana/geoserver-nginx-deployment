@@ -1,0 +1,129 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  shellcheck:
+    name: ShellCheck
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run shellcheck
+        run: |
+          shellcheck --version
+          shellcheck -x scripts/*.sh scripts/lib/*.sh geoserver/*.sh
+
+  validate:
+    name: Compose and NGINX config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Create .env from the example
+        run: cp .env.example .env
+
+      - name: docker compose config
+        run: docker compose config --quiet
+
+      - name: Install a self-signed certificate
+        run: ./scripts/init-cert.sh --self-signed
+
+      - name: nginx -t against the rendered template
+        run: docker compose run --rm --no-deps -T nginx nginx -t
+
+  smoke:
+    name: End-to-end smoke test
+    needs: [shellcheck, validate]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      ADMIN_USER: geoserver-admin
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Create .env for localhost
+        run: |
+          ADMIN_PASSWORD="$(openssl rand -hex 16)"
+          echo "::add-mask::$ADMIN_PASSWORD"
+          echo "ADMIN_PASSWORD=$ADMIN_PASSWORD" >> "$GITHUB_ENV"
+          sed -e 's/^DOMAIN=.*/DOMAIN=localhost/' \
+              -e "s/^GEOSERVER_ADMIN_USER=.*/GEOSERVER_ADMIN_USER=$ADMIN_USER/" \
+              -e "s/^GEOSERVER_ADMIN_PASSWORD=.*/GEOSERVER_ADMIN_PASSWORD=$ADMIN_PASSWORD/" \
+              .env.example > .env
+
+      - name: GeoServer refuses the default password
+        run: |
+          if docker compose run --rm --no-deps -T -e GEOSERVER_ADMIN_PASSWORD=geoserver geoserver; then
+            echo "GeoServer started with the default password" >&2
+            exit 1
+          fi
+
+      - name: Start the stack
+        run: |
+          ./scripts/init-cert.sh --self-signed
+          docker compose up -d --wait --wait-timeout 600
+          docker compose ps
+
+      - name: GeoServer port is not published
+        run: |
+          if curl -s --max-time 5 -o /dev/null http://localhost:8080/; then
+            echo "port 8080 is reachable" >&2
+            exit 1
+          fi
+
+      - name: HTTP redirects to HTTPS
+        run: |
+          location="$(curl -s -o /dev/null -w '%{redirect_url}' http://localhost/geoserver/web/)"
+          test "$location" = "https://localhost/geoserver/web/"
+
+      - name: WMS capabilities advertise the HTTPS proxy base URL
+        run: |
+          curl -fsSk 'https://localhost/geoserver/ows?service=WMS&version=1.3.0&request=GetCapabilities' \
+            | grep 'https://localhost/geoserver/ows' >/dev/null
+
+      - name: Security headers are present
+        run: |
+          headers="$(curl -fsSk -D - -o /dev/null https://localhost/geoserver/web/)"
+          echo "$headers"
+          for h in strict-transport-security x-content-type-options x-frame-options referrer-policy; do
+            grep -qi "^$h:" <<<"$headers" || { echo "missing header: $h" >&2; exit 1; }
+          done
+
+      - name: Admin credentials come from .env
+        run: |
+          curl -fsSk -o /dev/null -u "$ADMIN_USER:$ADMIN_PASSWORD" https://localhost/geoserver/rest/about/version.json
+          code="$(curl -sk -o /dev/null -w '%{http_code}' -u admin:geoserver https://localhost/geoserver/rest/about/version.json)"
+          test "$code" = "401"
+
+      - name: Backup and restore
+        run: |
+          rest=https://localhost/geoserver/rest
+          curl -fsSk -u "$ADMIN_USER:$ADMIN_PASSWORD" -X POST -H 'Content-Type: application/json' \
+            -d '{"workspace":{"name":"ci_ws"}}' "$rest/workspaces"
+          ./scripts/backup.sh
+          archive="$(find backups -name 'geoserver-data-*.tar.gz' | sort | tail -n 1)"
+          curl -fsSk -u "$ADMIN_USER:$ADMIN_PASSWORD" -X DELETE "$rest/workspaces/ci_ws"
+          ./scripts/restore.sh --yes "$archive"
+          curl -fsSk -o /dev/null -u "$ADMIN_USER:$ADMIN_PASSWORD" "$rest/workspaces/ci_ws.json"
+
+      - name: All services healthy
+        run: |
+          docker compose ps
+          unhealthy="$(docker compose ps --format '{{.Service}} {{.Health}}' | grep -v ' healthy$' || true)"
+          test -z "$unhealthy" || { echo "not healthy: $unhealthy" >&2; exit 1; }
+
+      - name: Logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail 200
